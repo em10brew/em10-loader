@@ -1,0 +1,70 @@
+em10-loader
+===========
+
+The Homebrew Channel of the E-M10.
+
+You patch it into the firmware once. After that it lives in the camera, and
+every time the camera powers on it reads C:\PLUGINS\LOAD.TXT off the SD card
+and loads the plugins listed there into RAM. To try a new plugin you change the
+files on the card, with no reflash. The plugins get a page of their own under
+Setup (the old Firmware screen, repurposed), where each one gets a card with its
+settings.
+
+This repo is the loader itself and the SDK you write plugins against. It does
+not install itself. Patching it into block 00 of the firmware is em10-fw's job
+(tools/patch.py), and the step-by-step is on the wiki:
+
+    https://em10.adabit.org
+
+How it works
+------------
+
+A plugin is a small freestanding MN103 program in a container called EMP:
+a 32-byte header, text, data and a relocation list. The loader loads up to six
+of them into a shared 640 KiB arena, rebases every absolute word byte by byte
+(the MN103 faults on an unaligned 32-bit load, so this is done a byte at a
+time on purpose), zeroes the BSS, and calls each plugin's em_main(api, self).
+From there a plugin registers its settings and its callbacks (on a captured
+frame, on a hardware register pass, on a shot) through the api struct in
+sdk/em10.h. That one header is the whole SDK.
+
+The on-screen keyboard the Homebrew page uses for text entry is ctr-osk-rt
+(loader/ctrosk/), which is a separate project of mine, vendored here.
+
+What's in here
+--------------
+
+  loader/            the resident loader: the block-00 entry (fw.S), the loader
+                     and relocator (loader.c), the Homebrew page (hbui.c), the
+                     keyboard (ctrosk/)
+  sdk/               em10.h (the plugin API) and plugin.ld (the link script a
+                     plugin is built against). emp.py packs a built ELF into an
+                     EMP; isacheck.sh rejects any am33-only instruction the
+                     MN103S can't run.
+  assets/           hbui_assets.h, the loader's fonts and icons as 2-bit
+                     coverage maps, pre-generated and committed so the loader
+                     builds with only the toolchain. hbui_assets.py regenerates
+                     it from the bundled fonts if you change the UI; that step
+                     wants resvg and Pillow, the plain build does not.
+
+Building
+--------
+
+You need an mn10300-elf GCC on PATH. em10-fw's setup.sh builds the matching
+binutils but not the compiler itself, so build one with crosstool-NG, or take
+the pre-built loader blobs from the release instead of building:
+
+    make                       # -> build/loader.text .data .hbui .sym
+    make TOOLCHAIN=/path/to/mn10300-elf-
+
+The .text/.data/.hbui blobs are what em10-fw's tools/patch.py drops into the
+firmware. On their own they do nothing; they have to be installed.
+
+Write a plugin
+--------------
+
+sdk/em10.h is the API and em10-plugins has eight worked examples. flat/flat.c
+and hwkey/hwkey.c are the ones to read first, at about eighty lines each.
+
+GPL-3.0. Loader and SDK by ada (cmdada). Fonts are Space Mono and Fira Code
+(OFL) and Material Symbols (Apache-2.0); their licenses are in assets/.
