@@ -4,11 +4,11 @@ em10-loader
 The Homebrew Channel of the E-M10.
 
 You patch it into the firmware once. After that it lives in the camera, and
-every time the camera powers on it reads C:\PLUGINS\LOAD.TXT off the SD card
-and loads the plugins listed there into RAM. To try a new plugin you change the
-files on the card, with no reflash. The plugins get a page of their own under
+every time the camera powers on it finds the plugins in C:\PLUGINS\ on the SD
+card and loads them into RAM. To try a new plugin you copy its file to the card,
+with no reflash. The plugins get a page of their own under
 Setup (the old Firmware screen, repurposed), where each one gets a card with its
-settings.
+logo and settings and can be switched on or off.
 
 This repo is the loader itself and the SDK you write plugins against. It does
 not install itself. Patching it into block 00 of the firmware is em10-fw's job
@@ -20,13 +20,20 @@ How it works
 ------------
 
 A plugin is a small freestanding MN103 program in a container called EMP:
-a 32-byte header, text, data and a relocation list. The loader loads up to six
-of them into a shared 640 KiB arena, rebases every absolute word byte by byte
+a 32-byte header, text, data and a relocation list. The text starts with an info
+block: a checksum, the name, version, author, description, compatible firmware and
+logo. The loader reads that first and leaves out anything damaged, switched off or
+made for other firmware. It loads up to 16 of the rest into a shared 640 KiB arena,
+rebases every absolute word byte by byte
 (the MN103 faults on an unaligned 32-bit load, so this is done a byte at a
 time on purpose), zeroes the BSS, and calls each plugin's em_main(api, self).
 From there a plugin registers its settings and its callbacks (on a captured
 frame, on a hardware register pass, on a shot) through the api struct in
 sdk/em10.h. That one header is the whole SDK.
+
+While a plugin's em_main runs, its file name is in C:\PLUGINS\STARTING.TXT. If the
+name is still there at power-on, the camera didn't survive starting that plugin, so
+it's left off until someone switches it on again.
 
 The on-screen keyboard the Homebrew page uses for text entry is ctr-osk-rt
 (loader/ctrosk/), which is a separate project of mine, vendored here.
@@ -38,8 +45,8 @@ What's in here
                      and relocator (loader.c), the Homebrew page (hbui.c), the
                      keyboard (ctrosk/)
   sdk/               em10.h (the plugin API) and plugin.ld (the link script a
-                     plugin is built against). emp.py packs a built ELF into an
-                     EMP; isacheck.sh rejects any am33-only instruction the
+                     plugin is built against). emp.py packs a built ELF and its
+                     plugin.toml into an EMP; isacheck.sh rejects any am33-only instruction the
                      MN103S can't run.
   assets/           hbui_assets.h, the loader's fonts and icons as 2-bit
                      coverage maps, pre-generated and committed so the loader
@@ -50,9 +57,10 @@ What's in here
 Building
 --------
 
-You need an mn10300-elf GCC on PATH. em10-fw's setup.sh builds the matching
-binutils but not the compiler itself, so build one with crosstool-NG, or take
-the pre-built loader blobs from the release instead of building:
+You need an mn10300-elf GCC on PATH. em10-toolchain has one to download, or take
+the pre-built loader blobs from em10-fw's release instead of building:
+
+    https://github.com/em10brew/em10-toolchain
 
     make                       # -> build/loader.text .data .hbui .sym
     make TOOLCHAIN=/path/to/mn10300-elf-
@@ -63,8 +71,8 @@ firmware. On their own they do nothing; they have to be installed.
 Write a plugin
 --------------
 
-sdk/em10.h is the API and em10-plugins has eight worked examples. flat/flat.c
-and hwkey/hwkey.c are the ones to read first, at about eighty lines each.
+sdk/em10.h is the API and em10-plugins has eight worked examples and a template.
+The steps and the file format are at https://em10.adabit.org/write-a-plugin.html
 
 GPL-3.0. Loader and SDK by ada (cmdada). Fonts are Space Mono and Fira Code
 (OFL) and Material Symbols (Apache-2.0); their licenses are in assets/.

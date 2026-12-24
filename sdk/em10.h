@@ -1,9 +1,11 @@
-/* E-M10 homebrew plugin interface, API version 7 (versions 1 to 6 still load).
+/* E-M10 homebrew plugin interface, API version 8 (versions 1 to 7 still load).
  *
- * A plugin is a .EMP file in C:\PLUGINS\ named in C:\PLUGINS\LOAD.TXT. The
- * loader in the firmware reads it the first time the Homebrew page opens or
- * a picture is developed, relocates it into the plugin arena and calls
- * em_main(api, self) once; em_main fills *self and returns 0.
+ * A plugin is a .EMP file in C:\PLUGINS\. The loader in the firmware finds
+ * every one there when the card is mounted, in file name order, reads its
+ * name, logo and compatible firmware (struct em_info, from plugin.toml),
+ * relocates it into the plugin arena and calls em_main(api, self) once;
+ * em_main fills *self and returns 0. A plugin that is switched off, made for
+ * other firmware or damaged is not run.
  *
  * The three cores do not share caches. Code and .rodata are mapped through
  * the cached view (0x6xxxxxxx/0x7xxxxxxx); .data, .bss and everything
@@ -24,7 +26,7 @@ typedef signed short s16;
 typedef unsigned int u32;
 typedef signed int s32;
 
-#define EM_API_VERSION 7
+#define EM_API_VERSION 8
 
 #ifdef __mn10300__
 #define EM_CACHED(p) ((void *)((u32)(p) >> 30 == 2 ? (u32)(p) - 0x40000000u : (u32)(p)))
@@ -35,6 +37,38 @@ typedef signed int s32;
 #endif
 
 typedef struct em_file em_file;
+
+/* What a .EMP says about itself, from its plugin.toml. It is the first
+ * EM_INFO_SIZE bytes of the text segment (sdk/plugin.ld keeps them free,
+ * sdk/emp.py fills them in), so with the 32-byte header it is the first 7
+ * sectors of the file and the loader reads it without the rest. Strings are
+ * ASCII and end in a NUL. */
+#define EM_INFO_SIZE 3552
+#define EM_LOGO_CARD 46         /* pixels, in the list */
+#define EM_LOGO_PANEL 60        /* in the plugin's panel */
+struct em_info {
+	u32 crc;                /* CRC-32 of the whole file with this word 0 */
+	u16 version;            /* of this struct: 1 */
+	u16 flags;              /* EM_INFO_OFF: not loaded until switched on */
+	char id[12];            /* up to 8 characters: the SETTINGS.TXT key */
+	char name[20];          /* up to 16 */
+	char ver[12];
+	char author[24];
+	char firmware[4][16];   /* what it runs on, "E-M10 1.4" */
+	char desc[160];
+	u32 uses;               /* EM_USE_* */
+	u32 colors[16];         /* 0xRRGGBB; 0 is transparent */
+	u8 logo_card[EM_LOGO_CARD * EM_LOGO_CARD / 2 + 2];   /* 4 bits a pixel, left one low */
+	u8 logo_panel[EM_LOGO_PANEL * EM_LOGO_PANEL / 2];
+	u8 reserved[324];
+};
+#define EM_INFO_OFF 1
+
+/* what only one plugin at a time can drive: the Homebrew page warns when
+ * two that are on share one */
+#define EM_USE_COLOR_KEY 1      /* yc[0x4b..0x4f] in on_hw */
+#define EM_USE_CHROMA_CURVES 2  /* yc[0x29..0x4a] in on_hw */
+#define EM_USE_FOCUS 4          /* focus_step */
 
 /* API 7: one call of a firmware function, the way its firmware callers make
  * it: `call fn,[regs],imm` builds fn's frame at the call site, so `regs`
@@ -142,15 +176,36 @@ static inline u32 em_raw_at(const struct em_raw *r, u32 x, u32 y)
 /* One row of the plugin's panel on Setup > Homebrew: Left/Right step its
  * value. The loader owns `value`: it restores it from
  * C:\PLUGINS\SETTINGS.TXT and saves it when the page closes. */
+struct em_range {
+	s16 min, max, step;         /* at most 256 steps */
+	const char *unit;           /* shown after the number, or NULL */
+};
+
 struct em_setting {
 	const char *label;          /* ASCII, up to 14 characters (the page cuts the rest) */
 	const char *const *names;   /* option names, ASCII, up to 12 characters */
-	u8 count;
-	u8 value;                   /* default until the loader sets it */
+	u8 count;                   /* API 8: 0 for a number, see EM_RANGE */
+	u8 value;                   /* default until the loader sets it; of a range, the step */
 };
 
+/* API 8: a number instead of names, { "Strength", EM_RANGE(&range), STEP };
+ * em_number is what it stands at */
+#define EM_RANGE(r) (const char *const *)(r), 0
+
+static inline const struct em_range *em_range(const struct em_setting *s)
+{
+	return (const struct em_range *)s->names;
+}
+
+static inline int em_number(const struct em_setting *s)
+{
+	return em_range(s)->min + s->value * em_range(s)->step;
+}
+
 struct em_plugin {
-	const char *name;           /* up to 8 characters; the SETTINGS.TXT key */
+	/* up to 8 characters; the SETTINGS.TXT key on loaders before API 8,
+	 * which do not read em_info (newer ones use its id) */
+	const char *name;
 	struct em_setting *settings;
 	u32 nsettings;
 	/* rec task, once per picture; may take seconds */
@@ -182,9 +237,11 @@ struct em_plugin {
 	 * its exposure; `shots` counts them since power-on. Any drive mode:
 	 * with interval shooting it runs between the frames. Keep it short. */
 	void (*on_shot)(u32 shots);
-	/* API 6: how the Homebrew page shows the plugin. Set them only when
-	 * api->version >= 6: an older loader's struct ends above. NULL / 0
-	 * shows the name, no description and the puzzle-piece icon. */
+	/* API 6: how the Homebrew page shows a plugin without em_info. One
+	 * with it can still set desc, to show its status in place of
+	 * plugin.toml's description. Set them only when api->version >= 6: an
+	 * older loader's struct ends above. NULL / 0 shows the name, no
+	 * description and the puzzle-piece icon. */
 	const char *title;          /* up to 16 characters, "Film looks" */
 	const char *desc;           /* a sentence or two; the page wraps it to 4 lines */
 	u32 icon;                   /* EM_ICON_* */
@@ -192,6 +249,10 @@ struct em_plugin {
 	 * only when api->version >= 7. A row whose setting has one option
 	 * works as a button. */
 	void (*on_ok)(u32 row);
+	/* API 8: setting `row` has a new value. Called for every row once the
+	 * saved values are in (FILEFGND, after em_main), then at each change on
+	 * the page (GUI task): keep it short, no card access. */
+	void (*on_setting)(u32 row);
 };
 
 /* API 6 icons (Material Symbols on the page) */

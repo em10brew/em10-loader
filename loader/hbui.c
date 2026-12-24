@@ -16,7 +16,9 @@
  * Keys come through the Setup list controller's handlers (fw.S KEY): in
  * the list Up/Down choose and OK opens a plugin's settings; there Up/Down
  * choose the setting, Left/Right step its value and MENU goes back to the
- * list. MENU in the list leaves the page. A key that changes
+ * list. The first row, "Load at start", is the loader's own: it switches the
+ * plugin on or off from the next power-on. MENU in the list leaves the page.
+ * A key that changes
  * the page also changes an (invisible) stock value, so the GUI redraws and
  * flips. */
 
@@ -47,10 +49,10 @@ static u32 pal_key[64];
 static u8 pal_val[64];
 
 /* page state */
-static int hb_sel;             /* card: plugins, then failed ones, then Firmware */
+static int hb_sel;             /* card: the plugins on the card, then Firmware */
 static int hb_top;             /* first card in view */
 static int hb_focus;           /* 0 the list, 1 the plugin's settings */
-static int hb_row;             /* setting in focus */
+static int hb_row;             /* row in focus: 0 Load at start, then the settings */
 static int hb_tick;
 /* the keyboard (API 7 edit_text) */
 static const char *kb_title;
@@ -243,17 +245,10 @@ static char *cat(char *d, const char *s)
 
 /* ---- the cards ---- */
 
-enum { K_PLUGIN, K_FAILED, K_FIRMWARE };
+static int ncards(void) { return nents + 1; }
 
-static int ncards(void) { return nplugins + nfailed + 1; }
-
-static int card_kind(int i, int *k)
-{
-	if (i < nplugins) { *k = i; return K_PLUGIN; }
-	if (i < nplugins + nfailed) { *k = i - nplugins; return K_FAILED; }
-	*k = 0;
-	return K_FIRMWARE;
-}
+/* the plugin of card i, NULL for the Firmware card */
+static struct entry *card(int i) { return i < nents ? &ents[i] : 0; }
 
 static u32 icon_accent(int ic)
 {
@@ -268,27 +263,64 @@ static u32 icon_accent(int ic)
 	}
 }
 
-static const char *plug_title(const struct em_plugin *p)
+static const char *plug_title(const struct entry *t)
 {
-	return p->title ? p->title : p->name;
-}
-
-static int card_icon(int i)
-{
-	int k, kind = card_kind(i, &k);
-	if (kind == K_FAILED) return IC_ERROR;
-	if (kind == K_FIRMWARE) return IC_INFO;
-	return plugins[k].icon < IC_INFO ? (int)plugins[k].icon : IC_PLUGIN;
+	if (t->info) return t->info->name;
+	if (t->p) return t->p->title ? t->p->title : t->p->name;
+	return t->file;
 }
 
 /* the first setting's value, which is what turns most plugins on */
-static const char *plug_state(const struct em_plugin *p, int *on)
+static int plug_active(const struct entry *t)
 {
-	*on = 0;
-	if (!p->nsettings) return "Loaded";
-	const struct em_setting *s = &p->settings[0];
-	*on = s->value != 0;
-	return s->value < s->count ? s->names[s->value] : "?";
+	return t->p && t->p->nsettings && t->p->settings[0].value;
+}
+
+/* another plugin that is on and drives the same hardware */
+static const struct entry *plug_clash(const struct entry *t)
+{
+	if (!t->info || !plug_active(t)) return 0;
+	for (int i = 0; i < nents; i++)
+		if (&ents[i] != t && ents[i].info && ents[i].info->uses & t->info->uses && plug_active(&ents[i]))
+			return &ents[i];
+	return 0;
+}
+
+static const char *plug_state(const struct entry *t, u32 *c, char b[24])
+{
+	*c = MUTED;
+	if (t->on != t->was_on) { *c = GOLD; return t->on ? "On after restart" : "Off after restart"; }
+	switch (t->state) {
+	case P_OFF: return "Off";
+	case P_FAILED: *c = LOVE; return "Did not load";
+	case P_CRASHED: *c = LOVE; return "Stopped the camera";
+	}
+	if (!t->p->nsettings) return "Loaded";
+	if (plug_active(t)) *c = FOAM;
+	if (plug_clash(t)) { *c = GOLD; return "Clash"; }
+	return set_name(&t->p->settings[0], t->p->settings[0].value, 1, b);
+}
+
+/* a plugin's logo, filling the tile; its corners are the tile's */
+static void logo(const struct em_info *in, int x, int y, int sz, int r, u32 bg)
+{
+	const u8 *px = sz == EM_LOGO_CARD ? in->logo_card : in->logo_panel, *m = corner_mask(r);
+	u32 rgb[16];
+	u8 lut[16];
+	for (int i = 0; i < 16; i++) {
+		rgb[i] = i ? in->colors[i] & 0xffffff : mix(bg, IRIS, 56);
+		lut[i] = pix(rgb[i]);
+	}
+	for (int j = 0; j < sz; j++) {
+		int cy = j < r ? j : j >= sz - r ? sz - 1 - j : r;
+		for (int i = 0; i < sz; i++) {
+			int k = j * sz + i, v = px[k / 2] >> 4 * (k & 1) & 15;
+			int cx = i < r ? i : i >= sz - r ? sz - 1 - i : r;
+			int c = cx < r && cy < r ? cov(m, r, cx, cy) : 3;
+			if (c == 3) put(x + i, y + j, lut[v]);
+			else if (c) put(x + i, y + j, pix(mix(bg, rgb[v], c == 1 ? 96 : 176)));
+		}
+	}
 }
 
 static void tile(int x, int y, int sz, int r, int ic, int big, u32 bg)
@@ -297,6 +329,15 @@ static void tile(int x, int y, int sz, int r, int ic, int big, u32 bg)
 	rrect(x, y, sz, sz, r, mix(bg, a, 56), bg);
 	int isz = big ? ICON_BIG : ICON_TILE;
 	icon(big ? icons_big : icons_tile, isz, ic, x + (sz - isz) / 2, y + (sz - isz) / 2, a, mix(bg, a, 56));
+}
+
+static void card_tile(const struct entry *t, int x, int y, int big, u32 bg)
+{
+	int sz = big ? EM_LOGO_PANEL : EM_LOGO_CARD, r = big ? 12 : 10;
+	if (t && t->info) { logo(t->info, x, y, sz, r, bg); return; }
+	int ic = !t ? IC_INFO : !t->p ? IC_ERROR : t->p->icon < IC_INFO ? (int)t->p->icon : IC_PLUGIN;
+	if (t && t->state == P_OFF) ic = IC_PLUGIN;
+	tile(x, y, sz, r, ic, big, bg);
 }
 
 #define LIST_X 20
@@ -309,26 +350,17 @@ static void tile(int x, int y, int sz, int r, int ic, int big, u32 bg)
 
 static void draw_card(int i, int y)
 {
-	int sel = i == hb_sel, k, kind = card_kind(i, &k), on = 0;
+	const struct entry *t = card(i);
+	int sel = i == hb_sel;
 	u32 bg = sel ? HL_MED : SURFACE;
 	if (sel && !hb_focus) ring(LIST_X, y, LIST_W, CARD_H, 12, 3, BASE);
 	rrect(LIST_X, y, LIST_W, CARD_H, 12, bg, sel && !hb_focus ? IRIS : BASE);
-	tile(LIST_X + 10, y + 10, 46, 10, card_icon(i), 0, bg);
+	card_tile(t, LIST_X + 10, y + 10, 0, bg);
 	int tx = LIST_X + 68;
-	const char *name, *state;
+	char b[24];
 	u32 sc = MUTED;
-	if (kind == K_PLUGIN) {
-		name = plug_title(&plugins[k]);
-		state = plug_state(&plugins[k], &on);
-		if (on) sc = FOAM;
-	} else if (kind == K_FAILED) {
-		name = fail_name[k];
-		state = "Did not load";
-		sc = LOVE;
-	} else {
-		name = "Firmware";
-		state = "1.4-ada \xb7 " LOADER_BUILD;
-	}
+	const char *name = t ? plug_title(t) : "Firmware";
+	const char *state = t ? plug_state(t, &sc, b) : "1.4-ada \xb7 " LOADER_BUILD;
 	text_n(F_NAME, tx, y + 12, name, (LIST_X + LIST_W - 12 - tx) / F_NAME->adv, TEXT, bg);
 	text_n(F_SMALL, tx, y + 40, state, (LIST_X + LIST_W - 12 - tx) / F_SMALL->adv, sc, bg);
 }
@@ -346,12 +378,11 @@ static void draw_list(void)
 		rrect(LIST_X + LIST_W + 6, LIST_Y, 4, LIST_H, 2, HL_LOW, BASE);
 		rrect(LIST_X + LIST_W + 6, ty, 4, th, 2, HL_HIGH, HL_LOW);
 	}
-	if (!nplugins && !nfailed) {
+	if (!nents) {
 		int y = LIST_Y + CARD_H + 24;
-		/* a card without LOAD.TXT keeps being retried for a while (file_idle) */
-		const char *msg = !loaded && !load_tries ? "Reading the card..." : !have_loadtxt
-			? "No plugins: put .EMP files in PLUGINS on the card and list them in PLUGINS\\LOAD.TXT."
-			: "LOAD.TXT names no plugins.";
+		/* a card without PLUGINS keeps being retried for a while (file_idle) */
+		const char *msg = !loaded && !load_tries ? "Reading the card..."
+			: "No plugins: put .EMP files in the PLUGINS folder on the card and restart the camera.";
 		wrap(F_SMALL, LIST_X + 8, y, LIST_W - 16, 20, 6, msg, MUTED, BASE);
 	}
 }
@@ -365,25 +396,24 @@ static void draw_list(void)
 #define SET_GAP 6
 #define SET_N 4
 
-static void panel_head(int ic, const char *title, const char *sub, u32 subc)
+static void panel_head(const struct entry *t, const char *title, const char *sub, u32 subc)
 {
-	tile(PANEL_X + 20, PANEL_Y + 20, 60, 12, ic, 1, SURFACE);
+	card_tile(t, PANEL_X + 20, PANEL_Y + 20, 1, SURFACE);
 	text_n(F_TITLE, PANEL_X + 96, PANEL_Y + 22, title, (PANEL_W - 110) / F_TITLE->adv, TEXT, SURFACE);
 	text_n(F_SMALL, PANEL_X + 96, PANEL_Y + 56, sub, (PANEL_W - 110) / F_SMALL->adv, subc, SURFACE);
 }
 
-static void draw_setting(const struct em_setting *s, int y, int focus)
+static void draw_row(const char *label, const char *v, int on, int y, int focus)
 {
 	int x = PANEL_X + 12, w = PANEL_W - 24, cy = y + SET_H / 2;
 	u32 bg = focus ? HL_MED : OVERLAY;
 	if (focus) ring(x, y, w, SET_H, 8, 2, SURFACE);
 	rrect(x, y, w, SET_H, 8, bg, focus ? IRIS : SURFACE);
-	char label[15];
+	char lb[15];
 	int n = 0;
-	for (; s->label[n] && n < 14; n++) label[n] = s->label[n];
-	label[n] = 0;
-	text_mid(F_LABEL, x + 14, cy, label, focus ? TEXT : SUBTLE, bg);
-	const char *v = s->value < s->count ? s->names[s->value] : "?";
+	for (; label[n] && n < 14; n++) lb[n] = label[n];
+	lb[n] = 0;
+	text_mid(F_LABEL, x + 14, cy, lb, focus ? TEXT : SUBTLE, bg);
 	char val[13];
 	for (n = 0; v[n] && n < 12; n++) val[n] = v[n];
 	val[n] = 0;
@@ -392,7 +422,7 @@ static void draw_setting(const struct em_setting *s, int y, int focus)
 		icon(icons_hint, ICON_HINT, IC_RIGHT, xr - ICON_HINT, cy - ICON_HINT / 2, IRIS, bg);
 		xr -= ICON_HINT + 2;
 	}
-	int xl = text_right(F_LABEL, xr, cy, val, s->value ? TEXT : MUTED, bg);
+	int xl = text_right(F_LABEL, xr, cy, val, on ? TEXT : MUTED, bg);
 	if (focus)
 		icon(icons_hint, ICON_HINT, IC_LEFT, xl - ICON_HINT - 2, cy - ICON_HINT / 2, IRIS, bg);
 }
@@ -403,73 +433,117 @@ static void info_row(int y, const char *label, const char *value)
 	text_right(F_LABEL, PANEL_X + PANEL_W - 24, y + 15, value, TEXT, SURFACE);
 }
 
+static int nrows(const struct entry *t)
+{
+	return 1 + (t->p ? (int)t->p->nsettings : 0);
+}
+
+static void draw_plugin(const struct entry *t)
+{
+	const struct em_info *in = t->info;
+	char buf[96], b[24], *e;
+	if (in) {
+		e = cat(buf, in->ver);
+		e = cat(e, " \xb7 ");
+		cat(e, in->author);
+	} else {
+		cat(buf, t->file);
+	}
+	panel_head(t, plug_title(t), buf, MUTED);
+	int y = PANEL_Y + 100;
+	const char *desc = t->p && t->p->desc ? t->p->desc : in ? in->desc : 0;
+	const struct entry *cl = plug_clash(t);
+	if (t->state == P_FAILED || t->state == P_CRASHED) {
+		e = cat(buf, t->state == P_FAILED ? "Did not load: " : "");
+		e = cat(e, t->why);
+		if (buf[0] >= 'a' && buf[0] <= 'z') buf[0] -= 32;
+		cat(e, ".");
+		y = wrap(F_BODY, PANEL_X + 20, y, PANEL_W - 40, 23, 2, buf, LOVE, SURFACE);
+		if (t->why == why_api) {
+			e = cat(buf, "It needs plugin API ");
+			cat(utoa(e, t->api), ", and this one has " XSTR(EM_API_VERSION) ".");
+			wrap(F_BODY, PANEL_X + 20, y, PANEL_W - 40, 23, 2, buf, SUBTLE, SURFACE);
+		} else if (t->why == why_firmware) {
+			e = cat(buf, "Made for ");
+			e = cat(e, in->firmware[0]);
+			for (int i = 1; i < 4 && in->firmware[i][0]; i++) { e = cat(e, ", "); e = cat(e, in->firmware[i]); }
+			cat(e, ". This is " FIRMWARE ".");
+			wrap(F_BODY, PANEL_X + 20, y, PANEL_W - 40, 23, 2, buf, SUBTLE, SURFACE);
+		} else if (t->state == P_CRASHED) {
+			wrap(F_BODY, PANEL_X + 20, y, PANEL_W - 40, 23, 2, "Set Load at start to On to try it again.", SUBTLE, SURFACE);
+		}
+	} else {
+		if (desc) wrap(F_BODY, PANEL_X + 20, y, PANEL_W - 40, 23, cl ? 3 : 4, desc, SUBTLE, SURFACE);
+		if (cl) {
+			cat(cat(buf, "Clashes with "), plug_title(cl));
+			text_n(F_SMALL, PANEL_X + 20, PANEL_Y + 176, buf, (PANEL_W - 40) / F_SMALL->adv, GOLD, SURFACE);
+		}
+	}
+	int n = nrows(t), top = hb_row >= SET_N ? hb_row - SET_N + 1 : 0;
+	for (int i = top; i < n && i < top + SET_N; i++) {
+		int ry = SET_Y + (i - top) * (SET_H + SET_GAP), focus = hb_focus && i == hb_row;
+		if (!i) { draw_row("Load at start", t->on ? "On" : "Off", t->on, ry, focus); continue; }
+		const struct em_setting *s = &t->p->settings[i - 1];
+		draw_row(s->label, set_name(s, s->value, 1, b), s->value, ry, focus);
+	}
+	if (n > SET_N) {
+		int h = SET_N * (SET_H + SET_GAP) - SET_GAP, th = h * SET_N / n, ty = SET_Y + (h - th) * top / (n - SET_N);
+		rrect(PANEL_X + PANEL_W - 8, SET_Y, 4, h, 2, HL_LOW, SURFACE);
+		rrect(PANEL_X + PANEL_W - 8, ty, 4, th, 2, HL_HIGH, HL_LOW);
+	}
+}
+
+static char *count(char *e, int n, const char *what)
+{
+	if (!n) return e;
+	if (e[-1] != ' ') e = cat(e, ", ");
+	return cat(utoa(e, n), what);
+}
+
 static void draw_panel(void)
 {
 	char buf[48], *e;
-	int k, kind = card_kind(hb_sel, &k);
+	const struct entry *t = card(hb_sel);
 	rrect(PANEL_X, PANEL_Y, PANEL_W, PANEL_H, 16, SURFACE, BASE);
-	if (kind == K_PLUGIN) {
-		struct em_plugin *p = &plugins[k];
-		int on;
-		plug_state(p, &on);
-		e = cat(buf, p->name);
-		e = cat(e, " \xb7 ");
-		cat(e, p->nsettings ? (on ? "on" : "off") : "loaded");
-		panel_head(card_icon(hb_sel), plug_title(p), buf, on ? FOAM : MUTED);
-		if (p->desc)
-			wrap(F_BODY, PANEL_X + 20, PANEL_Y + 100, PANEL_W - 40, 23, 4, p->desc, SUBTLE, SURFACE);
-		if (!p->nsettings) {
-			text(F_SMALL, PANEL_X + 20, SET_Y + 8, "No settings.", MUTED, SURFACE);
-			return;
-		}
-		int top = hb_row >= SET_N ? hb_row - SET_N + 1 : 0;
-		for (int i = 0; i < SET_N && top + i < (int)p->nsettings; i++)
-			draw_setting(&p->settings[top + i], SET_Y + i * (SET_H + SET_GAP), hb_focus && top + i == hb_row);
-	} else if (kind == K_FAILED) {
-		panel_head(IC_ERROR, fail_name[k], "Did not load", LOVE);
-		e = cat(buf, "The loader stopped at: ");
-		e = cat(e, fail_why[k] ? fail_why[k] : "?");
-		cat(e, ".");
-		int y = wrap(F_BODY, PANEL_X + 20, PANEL_Y + 100, PANEL_W - 40, 23, 3, buf, TEXT, SURFACE);
-		wrap(F_BODY, PANEL_X + 20, y + 12, PANEL_W - 40, 23, 4,
-		     "PLUGINS\\PLUGINS.LOG on the card has the whole story. A plugin built for a newer firmware needs that firmware.",
-		     SUBTLE, SURFACE);
+	if (t) { draw_plugin(t); return; }
+	panel_head(0, "adabit firmware", "E-M10 1.4, homebrew by ada", MUTED);
+	int y = PANEL_Y + 96;
+	info_row(y, "Build", LOADER_BUILD);
+	y += 32;
+	if (!loaded && !load_tries) {
+		cat(buf, "reading card");
 	} else {
-		panel_head(IC_INFO, "adabit firmware", "E-M10 1.4, homebrew by ada", MUTED);
-		int y = PANEL_Y + 96;
-		info_row(y, "Build", LOADER_BUILD);
-		y += 32;
-		if (!loaded && !load_tries) {
-			cat(buf, "reading card");
-		} else {
-			e = utoa(buf, nplugins);
-			e = cat(e, " loaded");
-			if (nfailed) { e = cat(e, ", "); e = utoa(e, nfailed); cat(e, " failed"); }
-		}
-		info_row(y, "Plugins", buf);
-		y += 32;
-		info_row(y, "Plugin API", "1 to " XSTR(EM_API_VERSION));
-		y += 32;
-		e = utoa(buf, (arena - ARENA_LO + 1023) / 1024);
-		e = cat(e, " of ");
-		e = utoa(e, (ARENA_HI - ARENA_LO) / 1024);
-		cat(e, " KiB");
-		info_row(y, "Plugin memory", buf);
-		y += 32;
-		info_row(y, "Movie clips", *(volatile u8 *)CLIP_LIMIT_INSN == 0xff ? "up to 9h06m" : "29 min");
-		y += 32;
-		e = utoa(buf, n_shots);
-		cat(e, " since power-on");
-		info_row(y, "Pictures", buf);
-		y += 32;
-		e = cat(buf, "D");
-		e = utoa(e, n_develop);
-		e = cat(e, " J");
-		e = utoa(e, n_jpeg);
-		e = cat(e, " R");
-		utoa(e, n_ran);
-		info_row(y, "Capture hooks", buf);
+		int off = 0;
+		for (int i = 0; i < nents; i++) off += ents[i].state == P_OFF;
+		buf[0] = ' ';
+		e = count(buf + 1, nplugins, " on");
+		e = count(e, off, " off");
+		e = count(e, nents - nplugins - off, " failed");
+		if (e == buf + 1) cat(e, "none");
 	}
+	info_row(y, "Plugins", buf[0] == ' ' ? buf + 1 : buf);
+	y += 32;
+	info_row(y, "Plugin API", "1 to " XSTR(EM_API_VERSION));
+	y += 32;
+	e = utoa(buf, (arena - ARENA_LO + ARENA_HI - arena_hi + 1023) / 1024);
+	e = cat(e, " of ");
+	e = utoa(e, (ARENA_HI - ARENA_LO) / 1024);
+	cat(e, " KiB");
+	info_row(y, "Plugin memory", buf);
+	y += 32;
+	info_row(y, "Movie clips", *(volatile u8 *)CLIP_LIMIT_INSN == 0xff ? "up to 9h06m" : "29 min");
+	y += 32;
+	e = utoa(buf, n_shots);
+	cat(e, " since power-on");
+	info_row(y, "Pictures", buf);
+	y += 32;
+	e = cat(buf, "D");
+	e = utoa(e, n_develop);
+	e = cat(e, " J");
+	e = utoa(e, n_jpeg);
+	e = cat(e, " R");
+	utoa(e, n_ran);
+	info_row(y, "Capture hooks", buf);
 }
 
 /* a key cap (icons or text) and what it does; returns the next x */
@@ -490,12 +564,6 @@ static int hint(int x, int ic1, int ic2, const char *key, const char *what)
 	return x + 22;
 }
 
-static int card_has_settings(int i)
-{
-	int k;
-	return card_kind(i, &k) == K_PLUGIN && plugins[k].nsettings;
-}
-
 static void draw_footer(void)
 {
 	int x = 24;
@@ -508,17 +576,19 @@ static void draw_footer(void)
 	}
 	if (!hb_focus) {
 		x = hint(x, IC_UP, IC_DOWN, 0, "Choose");
-		if (card_has_settings(hb_sel)) x = hint(x, -1, -1, "OK", "Settings");
+		if (card(hb_sel)) x = hint(x, -1, -1, "OK", "Settings");
 		hint(x, -1, -1, "MENU", "Leave");
 	} else {
-		int k;
-		card_kind(hb_sel, &k);
+		const struct entry *t = card(hb_sel);
 		x = hint(x, IC_UP, IC_DOWN, 0, "Setting");
 		x = hint(x, IC_LEFT, IC_RIGHT, 0, "Change");
-		if (plugins[k].on_ok) x = hint(x, -1, -1, "OK", "Select");
+		if (hb_row && t->p->on_ok) x = hint(x, -1, -1, "OK", "Select");
 		hint(x, -1, -1, "MENU", "Back");
 	}
-	if (hb_changed) text_right(F_SMALL, SCR_W - 24, 457, "Saved on leaving", MUTED, BASE);
+	int restart = 0;
+	for (int i = 0; i < nents; i++) restart |= ents[i].on != ents[i].was_on;
+	if (hb_changed || restart)
+		text_right(F_SMALL, SCR_W - 24, 457, restart ? "Restart to apply" : "Saved on leaving", restart ? GOLD : MUTED, BASE);
 }
 
 /* ---- the keyboard (API 7 edit_text) ----
@@ -702,26 +772,34 @@ int hb_key(void *ctrl, int dir)
 	/* only while the page exists: the ctor sets hb_this, vtable slot 0
 	 * clears it, and the object still carries the page's vtable */
 	if (!hb_this || *(u32 *)hb_this != HB_VTABLE) return 0;
-	int n = ncards(), k;
+	int n = ncards();
+	struct entry *t = card(hb_sel);
 	if (kb_open) {
 		kb_press(dir);
 	} else if (!hb_focus) {
 		if (dir == 6) return 0;
 		if (dir == 0) hb_sel = (hb_sel + n - 1) % n;
 		else if (dir == 1) hb_sel = (hb_sel + 1) % n;
-		else if (dir == 4 && card_has_settings(hb_sel)) { hb_focus = 1; hb_row = 0; }
+		else if (dir == 4 && t) { hb_focus = 1; hb_row = nrows(t) > 1; }
 	} else {
-		card_kind(hb_sel, &k);
-		struct em_plugin *p = &plugins[k];
-		int ns = p->nsettings;
-		struct em_setting *s = &p->settings[hb_row < ns ? hb_row : 0];
-		if (dir == 0) hb_row = (hb_row + ns - 1) % ns;
-		else if (dir == 1) hb_row = (hb_row + 1) % ns;
+		struct em_setting *s = hb_row ? &t->p->settings[hb_row - 1] : 0;
+		n = nrows(t);
+		if (dir == 0) hb_row = (hb_row + n - 1) % n;
+		else if (dir == 1) hb_row = (hb_row + 1) % n;
 		else if (dir == 6) hb_focus = 0;
-		else if (dir == 4 && p->on_ok) p->on_ok(hb_row);
-		else if (dir < 4 && s->count > 1) {
-			s->value = (s->value + (dir == 2 ? 1 : s->count - 1)) % s->count;
+		else if (dir == 4) {
+			if (s && t->p->on_ok) t->p->on_ok(hb_row - 1);
+		} else if (dir < 4 && !s) {
+			t->on = !t->on;
 			hb_changed = 1;
+		} else if (dir < 4 && (n = set_count(s)) > 1) {
+			int v = s->value + (dir == 2 ? 1 : -1);
+			if (s->count) v = (v + n) % n;                  /* names wrap, numbers stop */
+			if (v >= 0 && v < n && v != s->value) {
+				s->value = v;
+				hb_changed = 1;
+				if (t->api >= 8 && t->p->on_setting) t->p->on_setting(hb_row - 1);
+			}
 		}
 	}
 	hb_value3[0] = 'a' + (++hb_tick & 15);

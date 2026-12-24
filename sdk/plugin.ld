@@ -5,6 +5,7 @@ ENTRY(_em_main)
 SECTIONS
 {
 	.text 0 : {
+		. += 3552;      /* EM_INFO_SIZE: struct em_info, written by emp.py */
 		*(.text.em_main) *(.text .text.*)
 		*(.rodata .rodata.*)
 		. = ALIGN(32);

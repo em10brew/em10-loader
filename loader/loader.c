@@ -1,6 +1,7 @@
-/* Homebrew plugin loader: reads C:\PLUGINS\LOAD.TXT, loads each .EMP named
- * there into the plugin arena, runs the plugins' capture callbacks and shows
- * their settings on Setup > Homebrew. Entry points are the hooks in fw.S.
+/* Homebrew plugin loader: finds the .EMP files in C:\PLUGINS, loads the ones
+ * that are switched on into the plugin arena, runs the plugins' capture
+ * callbacks and shows their settings on Setup > Homebrew. Entry points are
+ * the hooks in fw.S.
  *
  * Every card access happens in FILEFGND, the task that executes all file
  * calls (other tasks' fopen/fread are messages to it, and the caller blocks
@@ -28,6 +29,8 @@ static void diag_log(void);
 static void raw_dump_write(void);
 static void reg_dump_write(void);
 static void sweep_idle(void), sweep_read(void);
+static void log_int(s32 v);
+void chroma_hook(void *job);
 static void reg_full_job(const u32 *ctx, int pre);
 
 /* The arena is 0xFF padding in block 00 (0x7E5FA803-0x7E6A0000), unused by
@@ -35,20 +38,44 @@ static void reg_full_job(const u32 *ctx, int pre);
  * holds stale lines of it and code can then run from the cached view. */
 #define ARENA_LO 0xbe600000u
 #define ARENA_HI 0xbe6a0000u
-#define MAXPLUG 6
+#define MAXPLUG 16             /* loaded at once */
+#define MAXENT 32              /* files in C:\PLUGINS */
 #ifndef LOADER_BUILD
 #define LOADER_BUILD "?"
 #endif
+/* the one firmware loader.ld's addresses are right for; a plugin names it
+ * in its plugin.toml */
+#define FIRMWARE "E-M10 1.4"
 #define HB_VTABLE 0x7e4d899c   /* the Homebrew page component's class */
 
 struct emp_header {
 	char magic[4];      /* "EMP1" */
-	u32 api, text_size, data_size, bss_size, nreloc, entry, reserved;
+	u32 api, text_size, data_size, bss_size, nreloc, entry;
+	u32 info_size;      /* EM_INFO_SIZE, or 0: a plugin made before API 8 */
+};
+#define HEAD_SIZE (sizeof(struct emp_header) + EM_INFO_SIZE)
+_Static_assert(sizeof(struct em_info) == EM_INFO_SIZE && HEAD_SIZE % 512 == 0, "em_info");
+
+/* a .EMP file on the card, and its card on the Homebrew page */
+enum { P_LOADED, P_OFF, P_FAILED, P_CRASHED };
+struct entry {
+	char file[32];
+	char key[12];                   /* in SETTINGS.TXT: the id, or the file's name */
+	const struct em_info *info;     /* NULL for a plugin made before API 8 */
+	const char *why;                /* P_FAILED */
+	struct em_plugin *p;            /* P_LOADED */
+	u8 state;
+	u8 on, was_on, dflt;            /* wanted, at power-on, unless SETTINGS.TXT says */
+	u8 api;
 };
 
 static struct em_plugin plugins[MAXPLUG];
-static int nplugins, nfailed;
+static int nplugins;
+static struct entry ents[MAXENT];
+static int nents;
 static u32 arena = ARENA_LO;
+static u32 arena_hi = ARENA_HI;    /* em_info of plugins that did not load is kept above */
+static int arena_full;             /* an alloc failed */
 static volatile int loaded;    /* FILEFGND gave up or finished loading */
 static int load_tries;
 #define LOAD_TRIES 200        /* FILEFGND messages to wait for a mounted card */
@@ -57,10 +84,6 @@ static volatile int develop_pending;
 /* Setup > Homebrew (hbui.c) */
 static void *volatile hb_this, *volatile hb_provider;
 static volatile int hb_dirty, log_dirty;
-/* plugins that did not load, for their cards there */
-static char fail_name[MAXPLUG * 2][13];
-static const char *fail_why[MAXPLUG * 2];
-static int have_loadtxt;
 static int hb_changed;       /* a value changed while the page is open */
 
 /* emulator self-test: em10emu pokes a picture (and optionally a raw frame
@@ -69,11 +92,12 @@ volatile u32 selftest_addr, selftest_w, selftest_h, selftest_done;
 u32 selftest_raw[16];
 /* and one of: 1 a picture is finished (the plugins' on_shot), 2
  * focus_step(selftest_arg), 3 the HTTP server's unknown-CGI hook on the
- * request text at selftest_arg; FILEFGND runs it and counts it off */
+ * request text at selftest_arg, 4 the colour stage hook (the plugins' on_hw)
+ * on the job at selftest_arg; FILEFGND runs it and counts it off */
 volatile u32 selftest_cmd, selftest_arg, selftest_cmds;
 
 static char logbuf[8192];
-static int loglen;
+static int loglen, log_old;     /* log_old: PLUGINS.LOG's size at power-on */
 
 void *memcpy(void *d, const void *s, u32 n)
 {
@@ -87,6 +111,15 @@ void *memset(void *d, int c, u32 n)
 {
 	u8 *p = d;
 	while (n--) *p++ = c;
+	return d;
+}
+
+void *memmove(void *d, const void *s, u32 n)
+{
+	u8 *o = d;
+	const u8 *i = s;
+	if (o < i) return memcpy(d, s, n);
+	while (n--) o[n] = i[n];
 	return d;
 }
 
@@ -144,19 +177,26 @@ static void api_log(const char *msg)
 	log_dirty = 1;
 }
 
+/* The firmware's fopen "wb" does not shorten a file, so what the last
+ * session left behind the new end is covered with blank lines. */
 static void log_flush(void)
 {
 	if (!loglen) return;
 	em_file *f = fw_fopen("C:\\PLUGINS\\PLUGINS.LOG", "wb");
 	if (!f) return;
-	fw_fwrite(logbuf, 1, loglen, f);
+	int n = loglen > log_old ? loglen : log_old;
+	memset(logbuf + loglen, '\n', n - loglen);
+	fw_fwrite(logbuf, 1, n, f);
 	fw_fclose(f);
 }
 
 static void *api_alloc(u32 size)
 {
 	u32 p = (arena + 31) & ~31u;
-	if (size > ARENA_HI - p) return 0;
+	if (p > arena_hi || size > arena_hi - p) {
+		arena_full = 1;
+		return 0;
+	}
 	arena = p + size;
 	return (void *)p;
 }
@@ -203,181 +243,467 @@ static const struct em_api api = {
 	api_picture_extra, api_parallel, api_focus_step, fw_call, api_edit_text, now_us,
 };
 
-/* ---- loading ---- */
+/* ---- SETTINGS.TXT ----
+ * One "KEY Label=Option" per line for each setting, and "KEY=On", "KEY=Off"
+ * or "KEY=Crashed" for a plugin that is not at its default. Lines of plugins
+ * that are not loaded are kept, so a plugin that is switched off or off the
+ * card gets its settings back later. */
+#define SETMAX 4096
+static char *set_text, *set_next;       /* SETMAX + 1 bytes each, in the arena */
+static int set_size;                    /* the file's length, blank tail included */
 
-static const char *load_why;
+static int is_eol(char c) { return c == '\r' || c == '\n' || !c; }
 
-static int load_fail(const char *why)
+/* the line's end; *key, *eq: how long its key is and where its = is (or the end) */
+static const char *line_split(const char *l, int *key, const char **eq)
 {
-	api_log(why);
-	load_why = why;
-	return -1;
+	const char *e = l;
+	*key = -1;
+	*eq = 0;
+	for (; !is_eol(*e); e++) {
+		if (*key < 0 && (*e == ' ' || *e == '=')) *key = e - l;
+		if (!*eq && *e == '=') *eq = e;
+	}
+	if (*key < 0) *key = e - l;
+	if (!*eq) *eq = e;
+	return e;
 }
 
-static int load_one(const char *name)
+static const char *next_line(const char *e)
 {
-	char path[24] = "C:\\PLUGINS\\";
-	int n = strlen(path), i;
-	for (i = 0; name[i] && n < (int)sizeof path - 1; i++) path[n++] = name[i];
-	path[n] = 0;
-	log_str(name);
-	log_str(": ");
-	if (nplugins == MAXPLUG) return load_fail("too many plugins");
-
-	/* The card driver reads whole sectors, so the file goes straight into
-	 * the arena in 512-byte units; text then runs where it landed and data
-	 * follows it. */
-	u32 base = (arena + 511) & ~511u, room = (ARENA_HI - base) & ~511u;
-	em_file *f = fw_fopen(path, "r");
-	if (!f) return load_fail("cannot open");
-	int got = 0, k;
-	do {
-		u32 want = room - got < 0x8000 ? room - got : 0x8000;
-		k = want ? fw_fread((void *)(base + got), 1, want, f) : 0;
-		if (k > 0) got += k;
-	} while (k == 0x8000);
-	fw_fclose(f);
-	struct emp_header *h = (struct emp_header *)base;
-	if (got < (int)sizeof *h || h->magic[0] != 'E' || h->magic[1] != 'M' || h->magic[2] != 'P' || h->magic[3] != '1') {
-		return load_fail("not an EMP1 file");
-	}
-	if (h->api < 1 || h->api > EM_API_VERSION) return load_fail("wrong API version");
-	u32 text = base + sizeof *h, data = text + h->text_size;
-	u32 *rel = (u32 *)(data + h->data_size);
-	if ((u32)got != sizeof *h + h->text_size + h->data_size + 4 * h->nreloc
-	    || data + h->data_size + h->bss_size > ARENA_HI) {
-		return load_fail("bad size");
-	}
-	if ((data + h->data_size) & 3) return load_fail("bad size");
-	u32 ctext = (u32)EM_CACHED(text);
-	for (u32 r = 0; r < h->nreloc; r++) {
-		/* most rebased words are immediates inside instructions, at any
-		 * byte offset, and the CPU faults on a misaligned word access */
-		u8 *w = (u8 *)((rel[r] >> 31 ? data : text) + (rel[r] & 0x7fffffff));
-		u32 v = rd32(w);
-		wr32(w, v >= 0x10000000 ? v - 0x10000000 + data : v + ctext);
-	}
-	memset((void *)(data + h->data_size), 0, h->bss_size);
-	arena = data + h->data_size + h->bss_size;
-
-	struct em_plugin *p = &plugins[nplugins];
-	memset(p, 0, sizeof *p);
-	int (*entry)(const struct em_api *, struct em_plugin *) = (void *)(ctext + h->entry);
-	int rc = entry(&api, p);
-	if (rc) { log_str("init failed "); log_num(rc); api_log(""); load_why = "its own start-up (em_main)"; return -1; }
-	if (!p->name) p->name = "?";
-	nplugins++;
-	log_str("loaded ");
-	log_str(p->name);
-	log_str(", ");
-	log_num(h->text_size);
-	log_str("+");
-	log_num(h->data_size + h->bss_size);
-	api_log(" bytes");
-	return 0;
+	while (*e == '\r' || *e == '\n') e++;
+	return e;
 }
 
-static struct em_setting *setting_at(int k, struct em_plugin **owner)
+static int key_is(const char *l, int n, const char *key)
 {
-	for (int i = 0; i < nplugins; i++) {
-		if (k < (int)plugins[i].nsettings) {
-			if (owner) *owner = &plugins[i];
-			return &plugins[i].settings[k];
-		}
-		k -= plugins[i].nsettings;
-	}
-	return 0;
+	return strlen(key) == n && streq_n(l, key, n);
 }
 
-/* SETTINGS.TXT: one "PLUGIN Label=Option" per line */
-static char filebuf[1024];
-
-static void settings_read(void)
+/* how many values a setting has, and value v as text */
+static int set_count(const struct em_setting *s)
 {
+	if (s->count) return s->count;
+	const struct em_range *r = em_range(s);
+	int n = r && r->step > 0 ? (r->max - r->min) / r->step + 1 : 1;
+	return n < 1 ? 1 : n > 256 ? 256 : n;
+}
+
+static const char *set_name(const struct em_setting *s, int v, int unit, char b[24])
+{
+	if (v >= set_count(s)) return "?";
+	if (s->count) return s->names[v];
+	const struct em_range *r = em_range(s);
+	if (!r) return "?";
+	int x = r->min + v * r->step, i = 7, n = 0;
+	char t[8];
+	u32 m = x < 0 ? -x : x;
+	t[i] = 0;
+	do t[--i] = '0' + m % 10; while ((m /= 10) && i > 1);
+	if (x < 0) t[--i] = '-';
+	while (t[i]) b[n++] = t[i++];
+	for (const char *u = unit ? r->unit : 0; u && *u && n < 23; ) b[n++] = *u++;
+	b[n] = 0;
+	return b;
+}
+
+static void settings_load(void)
+{
+	if (!set_text) {
+		set_text = api_alloc(SETMAX + 1);
+		set_next = api_alloc(SETMAX + 1);
+	}
+	set_text[0] = 0;
 	em_file *f = fw_fopen("C:\\PLUGINS\\SETTINGS.TXT", "r");
 	if (!f) return;
-	int n = fw_fread(filebuf, 1, sizeof filebuf - 1, f);
+	int n = fw_fread(set_text, 1, SETMAX, f);
 	fw_fclose(f);
-	if (n <= 0) return;
-	filebuf[n] = 0;
-	for (char *line = filebuf; *line; ) {
-		char *end = line;
-		while (*end && *end != '\r' && *end != '\n') end++;
-		char *eq = line;
-		while (eq < end && *eq != '=') eq++;
-		struct em_plugin *p;
-		struct em_setting *s;
-		for (int k = 0; eq < end && (s = setting_at(k, &p)); k++) {
-			int nl = strlen(p->name), sl = strlen(s->label);
-			if (line + nl + 1 + sl != eq || line[nl] != ' ' || !streq_n(line, p->name, nl)
-			    || !streq_n(line + nl + 1, s->label, sl))
-				continue;
-			int vl = end - eq - 1;
-			for (int v = 0; v < s->count; v++)
-				if (strlen(s->names[v]) == vl && streq_n(eq + 1, s->names[v], vl)) s->value = v;
+	if (n < 0) n = 0;
+	set_size = n;
+	set_text[n] = 0;
+}
+
+/* a plugin's saved values, after its em_main */
+static void settings_apply(struct em_plugin *p)
+{
+	const char *eq;
+	char b[24];
+	int nk;
+	for (const char *l = set_text, *e; *l; l = next_line(e)) {
+		e = line_split(l, &nk, &eq);
+		if (l + nk == eq || !key_is(l, nk, p->name)) continue;
+		for (u32 k = 0; k < p->nsettings; k++) {
+			struct em_setting *s = &p->settings[k];
+			if (!key_is(l + nk + 1, eq - l - nk - 1, s->label)) continue;
+			for (int v = 0, n = set_count(s); v < n; v++)
+				if (key_is(eq + 1, e - eq - 1, set_name(s, v, 0, b))) s->value = v;
 		}
-		line = end;
-		while (*line == '\r' || *line == '\n') line++;
 	}
+}
+
+/* 0 off, 1 on, 2 crashed, -1 when the file does not say */
+static int settings_on(const char *key)
+{
+	const char *eq;
+	int nk, r = -1;
+	for (const char *l = set_text, *e; *l; l = next_line(e)) {
+		e = line_split(l, &nk, &eq);
+		if (l + nk != eq || !key_is(l, nk, key)) continue;
+		int n = e - eq - 1;
+		if (key_is(eq + 1, n, "On")) r = 1;
+		else if (key_is(eq + 1, n, "Off")) r = 0;
+		else if (key_is(eq + 1, n, "Crashed")) r = 2;
+	}
+	return r;
+}
+
+static int set_put(int n, const char *s, int len)
+{
+	for (int i = 0; i < len && n < SETMAX; i++) set_next[n++] = s[i];
+	return n;
 }
 
 static void settings_write(void)
 {
-	int n = 0;
-	struct em_plugin *p;
-	struct em_setting *s;
-	for (int k = 0; (s = setting_at(k, &p)); k++) {
-		const char *parts[] = { p->name, " ", s->label, "=", s->names[s->value], "\r\n" };
-		for (int i = 0; i < 6; i++)
-			for (const char *c = parts[i]; *c && n < (int)sizeof filebuf; c++) filebuf[n++] = *c;
+	int n = 0, nk;
+	const char *eq;
+	char b[24];
+	for (int i = 0; i < nents; i++) {
+		struct entry *t = &ents[i];
+		const char *v = t->state == P_CRASHED && !t->on ? "=Crashed\r\n" : t->on ? "=On\r\n" : "=Off\r\n";
+		if (t->state != P_CRASHED && t->on == t->dflt) continue;
+		n = set_put(n, t->key, strlen(t->key));
+		n = set_put(n, v, strlen(v));
 	}
+	for (int i = 0; i < nplugins; i++) {
+		struct em_plugin *p = &plugins[i];
+		for (u32 k = 0; k < p->nsettings; k++) {
+			const char *parts[] = { p->name, " ", p->settings[k].label, "=",
+						set_name(&p->settings[k], p->settings[k].value, 0, b), "\r\n" };
+			for (int j = 0; j < 6; j++) n = set_put(n, parts[j], strlen(parts[j]));
+		}
+	}
+	for (const char *l = set_text, *e; *l; l = next_line(e)) {
+		int ours = 0;
+		e = line_split(l, &nk, &eq);
+		if (!is_eol(*eq)) {
+			if (l + nk == eq)
+				for (int i = 0; i < nents; i++) ours |= key_is(l, nk, ents[i].key);
+			else
+				for (int i = 0; i < nplugins; i++) ours |= key_is(l, nk, plugins[i].name);
+		} else if (*l != '#') {
+			ours = 1;                       /* not a line of this file */
+		}
+		if (ours || n + (e - l) + 2 > SETMAX) continue;
+		n = set_put(n, l, e - l);
+		n = set_put(n, "\r\n", 2);
+	}
+	set_next[n] = 0;
 	em_file *f = fw_fopen("C:\\PLUGINS\\SETTINGS.TXT", "wb");
 	if (!f) return;
-	fw_fwrite(filebuf, 1, n, f);
+	if (set_size < n) set_size = n;
+	memset(set_next + n, '\n', set_size - n);       /* see log_flush */
+	fw_fwrite(set_next, 1, set_size, f);
+	fw_fclose(f);
+	set_next[n] = 0;
+	char *t = set_text;
+	set_text = set_next;
+	set_next = t;
+}
+
+/* ---- the plugins on the card ---- */
+
+/* findfirst and friends (notes/network.md): run here, in FILEFGND, they go
+ * straight to the FAT layer */
+struct find {
+	u32 attr;               /* FAT attributes */
+	u32 time[3];
+	u32 size, pad;
+	char name[256];
+};
+_Static_assert(sizeof(struct find) == 280, "find block");
+#define ATTR_SKIP 0x1a          /* hidden, volume label, directory */
+
+static int find_call(u32 fn, u32 regs, u32 imm, u32 d0, const void *a0, void *a1)
+{
+	struct em_fwcall c;
+	memset(&c, 0, sizeof c);
+	c.fn = fn;
+	c.regs = regs;
+	c.imm = imm;
+	c.d0 = d0;
+	c.a0 = (u32)a0;
+	c.a1 = (u32)a1;
+	return (int)fw_call(&c);
+}
+#define find_first(pattern, f) find_call(0x7de9e823, 0xb0, 0x20, 0, pattern, f)
+#define find_next(h, f) find_call(0x7de9e8be, 0xb0, 0x10, h, f, 0)
+#define find_close(h) find_call(0x7de9e921, 0xa0, 0x0c, h, 0, 0)
+
+static int name_cmp(const char *a, const char *b)
+{
+	for (;; a++, b++) {
+		int x = *a, y = *b;
+		if (x >= 'a' && x <= 'z') x -= 32;
+		if (y >= 'a' && y <= 'z') y -= 32;
+		if (x != y || !x) return x - y;
+	}
+}
+
+/* fills ents[] in name order; -1 when there is no card or no folder yet */
+static int scan(void)
+{
+	static struct find f;
+	memset(&f, 0, sizeof f);
+	int h = find_first("C:\\PLUGINS\\*", &f), extra = 0;
+	if (h == -1) return -1;
+	do {
+		int n = strlen(f.name);
+		if (f.attr & ATTR_SKIP || f.name[0] == '.') continue;
+		if (!name_cmp(f.name, "PLUGINS.LOG"))
+			log_old = f.size < sizeof logbuf ? (int)f.size : (int)sizeof logbuf;
+		if (n < 5 || name_cmp(f.name + n - 4, ".EMP")) continue;
+		if (nents == MAXENT || n >= (int)sizeof ents[0].file) { extra++; continue; }
+		int i = nents++;
+		for (; i && name_cmp(f.name, ents[i - 1].file) < 0; i--) ents[i] = ents[i - 1];
+		memset(&ents[i], 0, sizeof ents[i]);
+		memcpy(ents[i].file, f.name, n + 1);
+	} while (!find_next(h, &f));
+	find_close(h);
+	log_str("E-M10 plugin loader " LOADER_BUILD ", API ");
+	log_num(EM_API_VERSION);
+	log_str(", " FIRMWARE ", ");
+	log_num(nents);
+	api_log(" plugins on the card");
+	if (extra) {
+		log_num(extra);
+		api_log(" more left out: over 32 files, or a name over 31 characters");
+	}
+	return 0;
+}
+
+/* STARTING.TXT names the plugin whose em_main is running. A name still in it
+ * at power-on is a plugin the camera did not survive starting. Always the
+ * same length, so after the first time only its one sector changes. */
+#define START_LEN 64
+static char start_buf[START_LEN + 1];
+
+static void start_mark(const char *file)
+{
+	int n = 0;
+	for (; file[n] && n < START_LEN - 2; n++) start_buf[n] = file[n];
+	memset(start_buf + n, ' ', START_LEN - 2 - n);
+	start_buf[START_LEN - 2] = '\r';
+	start_buf[START_LEN - 1] = '\n';
+	em_file *f = fw_fopen("C:\\PLUGINS\\STARTING.TXT", "wb");
+	if (!f) return;
+	fw_fwrite(start_buf, 1, START_LEN, f);
+	fw_fclose(f);
+}
+
+static void start_read(void)
+{
+	start_buf[0] = 0;
+	em_file *f = fw_fopen("C:\\PLUGINS\\STARTING.TXT", "r");
+	if (!f) return;
+	int n = fw_fread(start_buf, 1, START_LEN, f);
+	fw_fclose(f);
+	while (n > 0 && start_buf[n - 1] <= ' ') n--;
+	start_buf[n < 0 ? 0 : n] = 0;
+}
+
+static const char why_firmware[] = "it is for other firmware", why_api[] = "it needs a newer plugin loader";
+
+static u32 crc32(const u8 *p, u32 n)
+{
+	static const u32 t[16] = {
+		0x00000000, 0x1db71064, 0x3b6e20c8, 0x26d930ac, 0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
+		0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c, 0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c,
+	};
+	u32 c = ~0u;
+	while (n--) {
+		c ^= *p++;
+		c = c >> 4 ^ t[c & 15];
+		c = c >> 4 ^ t[c & 15];
+	}
+	return ~c;
+}
+
+static int read_all(u32 to, u32 n, em_file *f)
+{
+	u32 got = 0;
+	while (got < n) {
+		u32 want = n - got < 0x8000 ? n - got : 0x8000;
+		int k = fw_fread((void *)(to + got), 1, want, f);
+		if (k <= 0) break;
+		got += k;
+		if ((u32)k < want) break;
+	}
+	return got;
+}
+
+static int entry_end(struct entry *t, int state, const char *why)
+{
+	t->state = state;
+	t->why = why;
+	api_log(why);
+	return state;
+}
+
+/* The file goes straight into the arena in whole sectors, as the card
+ * driver reads them; text then runs where it landed and data follows it. */
+static int load_file(struct entry *t, em_file *f, u32 base, int crashed)
+{
+	static const char *const no_room = "not enough plugin memory left";
+	struct emp_header *h = (struct emp_header *)base;
+	if (base > arena_hi || arena_hi - base < HEAD_SIZE) return entry_end(t, P_FAILED, no_room);
+	u32 got = read_all(base, HEAD_SIZE, f);
+	int magic = got >= sizeof *h && h->magic[0] == 'E' && h->magic[1] == 'M' && h->magic[2] == 'P' && h->magic[3] == '1';
+	struct em_info *info = 0;
+	if (magic && h->info_size == EM_INFO_SIZE && got == HEAD_SIZE) {
+		info = (struct em_info *)(base + sizeof *h);
+		if (info->version != 1) info = 0;
+	}
+	int n = strlen(t->file) - 4;
+	if (info) {
+		info->id[8] = info->name[16] = info->ver[11] = info->author[23] = info->desc[159] = 0;
+		for (int i = 0; i < 4; i++) info->firmware[i][15] = 0;
+		if (info->id[0]) n = 0;
+	}
+	for (int i = 0; i < n && i < 11; i++) t->key[i] = t->file[i];
+	if (!n) memcpy(t->key, info->id, 9);
+	t->info = info;
+	t->api = magic ? h->api : 0;
+	t->dflt = !(info && info->flags & EM_INFO_OFF);
+	int on = settings_on(t->key);
+	t->on = t->was_on = on < 0 ? t->dflt : on == 1;
+	if (!magic) return entry_end(t, P_FAILED, "it is not a plugin file");
+
+	for (struct entry *o = ents; o < t; o++)
+		if (!name_cmp(o->key, t->key)) {
+			t->on = t->was_on = o->on;
+			return entry_end(t, P_FAILED, "another file on the card is the same plugin");
+		}
+	if (info) {
+		int ok = 0;
+		for (int i = 0; i < 4; i++) ok |= !name_cmp(info->firmware[i], FIRMWARE);
+		if (!ok) return entry_end(t, P_FAILED, why_firmware);
+	}
+	if (h->api < 1 || h->api > EM_API_VERSION) return entry_end(t, P_FAILED, why_api);
+	if (crashed || on == 2) {
+		t->on = t->was_on = 0;
+		if (crashed) hb_dirty = 1;
+		return entry_end(t, P_CRASHED, "left off: the camera stopped while starting it");
+	}
+	if (!t->on) return entry_end(t, P_OFF, "switched off");
+	if (nplugins == MAXPLUG) return entry_end(t, P_FAILED, "16 plugins are loaded already");
+
+	const u32 most = ARENA_HI - ARENA_LO;
+	if (h->text_size > most || h->data_size > most || h->bss_size > most || h->nreloc > most / 4
+	    || h->text_size < h->info_size || h->entry >= h->text_size || (h->text_size | h->data_size) & 3)
+		return entry_end(t, P_FAILED, "the file is damaged");
+	u32 text = base + sizeof *h, data = text + h->text_size;
+	u32 *rel = (u32 *)(data + h->data_size);
+	u32 size = sizeof *h + h->text_size + h->data_size + 4 * h->nreloc;
+	u32 end = data + h->data_size + h->bss_size, whole = base + ((size + 511) & ~511u);
+	if ((end > whole ? end : whole) > arena_hi) return entry_end(t, P_FAILED, no_room);
+	if (got == HEAD_SIZE && size > got) got += read_all(base + got, ((size + 511) & ~511u) - got, f);
+	if (got != size) return entry_end(t, P_FAILED, "the file is damaged");
+	if (info) {
+		u32 crc = info->crc;
+		info->crc = 0;
+		if (crc32((const u8 *)base, size) != crc) return entry_end(t, P_FAILED, "the file is damaged");
+	}
+	u32 ctext = (u32)EM_CACHED(text);
+	for (u32 r = 0; r < h->nreloc; r++) {
+		/* most rebased words are immediates inside instructions, at any
+		 * byte offset, and the CPU faults on a misaligned word access */
+		u32 at = rel[r] & 0x7fffffff;
+		if (at + 4 > (rel[r] >> 31 ? h->data_size : h->text_size)) return entry_end(t, P_FAILED, "the file is damaged");
+		u8 *w = (u8 *)((rel[r] >> 31 ? data : text) + at);
+		u32 v = rd32(w);
+		wr32(w, v >= 0x10000000 ? v - 0x10000000 + data : v + ctext);
+	}
+	memset((void *)(data + h->data_size), 0, h->bss_size);
+	u32 before = arena, sizes = h->text_size, rest = h->data_size + h->bss_size;
+	arena = end;
+	arena_full = 0;
+
+	struct em_plugin *p = &plugins[nplugins];
+	memset(p, 0, sizeof *p);
+	start_mark(t->file);
+	int (*entry)(const struct em_api *, struct em_plugin *) = (void *)(ctext + h->entry);
+	int rc = entry(&api, p);
+	if (rc) {
+		log_str("em_main returned ");
+		log_int(rc);
+		log_str(", ");
+		arena = before;
+		return entry_end(t, P_FAILED, arena_full ? no_room : "it stopped in its own start-up (em_main)");
+	}
+	if (info || !p->name) p->name = t->key;
+	t->p = p;
+	settings_apply(p);
+	/* the capture hooks and the page go by nplugins */
+	nplugins++;
+	t->state = P_LOADED;
+	log_str("loaded ");
+	log_str(p->name);
+	if (info) {
+		log_str(" ");
+		log_str(info->ver);
+	}
+	log_str(", ");
+	log_num(sizes);
+	log_str("+");
+	log_num(rest);
+	api_log(" bytes");
+	for (u32 k = 0; h->api >= 8 && p->on_setting && k < p->nsettings; k++) p->on_setting(k);
+	return P_LOADED;
+}
+
+static void load_one(struct entry *t, int crashed)
+{
+	char path[48] = "C:\\PLUGINS\\";
+	memcpy(path + strlen(path), t->file, strlen(t->file) + 1);
+	log_str(t->file);
+	log_str(": ");
+	u32 base = (arena + 511) & ~511u;
+	em_file *f = fw_fopen(path, "r");
+	if (!f) {
+		/* the firmware lists long file names but only opens 8.3 ones */
+		int n = strlen(t->file) - 4, bad = n > 8;
+		for (int i = 0; i < n; i++) bad |= t->file[i] == ' ' || t->file[i] == '.';
+		memcpy(t->key, t->file, 11);
+		t->on = t->was_on = t->dflt = 1;
+		entry_end(t, P_FAILED, bad ? "rename the file: up to 8 letters, no spaces" : "the file cannot be opened");
+		return;
+	}
+	if (load_file(t, f, base, crashed) != P_LOADED && t->info) {
+		/* the next plugin lands on top of it */
+		arena_hi = (arena_hi - EM_INFO_SIZE) & ~31u;
+		memmove((void *)arena_hi, t->info, EM_INFO_SIZE);
+		t->info = (const struct em_info *)arena_hi;
+	}
 	fw_fclose(f);
 }
 
 static int load_all(void)
 {
-	em_file *f = fw_fopen("C:\\PLUGINS\\LOAD.TXT", "r");
-	if (!f) return -1;
-	have_loadtxt = 1;
-	int n = fw_fread(filebuf, 1, sizeof filebuf - 1, f);
-	fw_fclose(f);
-	if (n < 0) n = 0;
-	filebuf[n] = 0;
-	/* load_one reuses filebuf through settings_read only after this loop,
-	 * so the names are copied out first */
-	char names[MAXPLUG * 2][13];
-	int count = 0;
-	for (char *c = filebuf; *c && count < MAXPLUG * 2; ) {
-		while (*c == ' ' || *c == '\t' || *c == '\r' || *c == '\n') c++;
-		int len = 0;
-		if (*c == '#') len = -1;
-		while (*c && *c != '\r' && *c != '\n') {
-			if (len >= 0 && len < 12 && *c != ' ' && *c != '\t') names[count][len++] = *c;
-			c++;
-		}
-		if (len > 0) names[count++][len] = 0;
-	}
-	log_str("E-M10 plugin loader " LOADER_BUILD ", API ");
-	log_num(EM_API_VERSION);
-	api_log("");
-	for (int i = 0; i < count; i++)
-		if (load_one(names[i])) {
-			int k;
-			for (k = 0; names[i][k]; k++) fail_name[nfailed][k] = names[i][k];
-			fail_name[nfailed][k] = 0;
-			fail_why[nfailed++] = load_why;
-		}
-	settings_read();
+	if (scan()) return -1;
+	settings_load();
+	start_read();
+	char crashed[START_LEN + 1];
+	memcpy(crashed, start_buf, sizeof crashed);
+	for (int i = 0; i < nents; i++) load_one(&ents[i], crashed[0] && !name_cmp(crashed, ents[i].file));
+	if (start_buf[0]) start_mark("");
 	return 0;
 }
 
 /* FILEFGND, at the top of its message loop: load once a card answers,
  * then save settings and the log when the other hooks ask for it. A card
- * without LOAD.TXT looks the same as one not mounted yet, so loading gives
- * up after LOAD_TRIES messages. */
+ * without a PLUGINS folder looks the same as one not mounted yet, so loading
+ * gives up after LOAD_TRIES messages. */
 void file_idle(void)
 {
 	if (!loaded) {
@@ -622,6 +948,8 @@ static void selftest_idle(void)
 		api_focus_step((int)selftest_arg);
 	} else if (c == 3) {
 		r = cgi_unknown((const char *)selftest_arg);
+	} else if (c == 4) {
+		chroma_hook((void *)selftest_arg);
 	}
 	selftest_cmds++;
 	log_str("selftest ");
@@ -1346,21 +1674,23 @@ static void run_plugins_timed(struct em_ycc *img, struct em_raw *raw)
 	img->data = EM_CACHED(img->data);
 	if (raw) raw->data = EM_CACHED(raw->data);
 	fw_dcache_flush();
-	for (int i = 0; i < nplugins; i++) {
+	/* a raw plugin rebuilds the picture, so all of those come before the
+	 * ones that change it, whatever order the files loaded in */
+	for (int i = 0; raw && i < nplugins; i++) {
+		if (!plugins[i].on_raw) continue;
 		u32 t = now_us();
-		if (raw && plugins[i].on_raw) {
-			par_parts = 0;
-			plugins[i].on_raw(img, raw);
-			log_ms("time raw ", plugins[i].name, t, now_us());
-			par_log();
-			t = now_us();
-		}
-		if (plugins[i].on_ycc) {
-			par_parts = 0;
-			plugins[i].on_ycc(img);
-			log_ms("time ycc ", plugins[i].name, t, now_us());
-			par_log();
-		}
+		par_parts = 0;
+		plugins[i].on_raw(img, raw);
+		log_ms("time raw ", plugins[i].name, t, now_us());
+		par_log();
+	}
+	for (int i = 0; i < nplugins; i++) {
+		if (!plugins[i].on_ycc) continue;
+		u32 t = now_us();
+		par_parts = 0;
+		plugins[i].on_ycc(img);
+		log_ms("time ycc ", plugins[i].name, t, now_us());
+		par_log();
 	}
 	fw_dcache_flush();
 	log_ms("time total", "", t0, now_us());
