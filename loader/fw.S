@@ -158,6 +158,12 @@ _fw_call:
 	mov d0,(sp)
 	mov d0,mdr
 	mov sp,a3
+	/* lowered before the registers are stored under it: an interrupt
+	 * pushes its frame at sp, over anything below */
+	movbu (5,a2),d1
+	mov sp,a0
+	sub d1,a0
+	mov a0,sp
 	movbu (4,a2),d1
 	btst 0x80,d1
 	beq 2f
@@ -175,11 +181,7 @@ _fw_call:
 	beq 5f
 	add -4,a3
 	mov a3,(a3)
-5:	movbu (5,a2),d1
-	mov sp,a3
-	sub d1,a3
-	mov a3,sp
-	mov (0,a2),a3
+5:	mov (0,a2),a3
 	mov (8,a2),d0
 	mov (12,a2),d1
 	mov (16,a2),a0
