@@ -71,7 +71,7 @@ firmware. On their own they do nothing; they have to be installed.
 Write a plugin
 --------------
 
-sdk/em10.h is the API and em10-plugins has eight worked examples and a template.
+sdk/em10.h is the API and em10-plugins has eleven worked examples and a template.
 The steps and the file format are at https://em10.adabit.org/write-a-plugin.html
 
 GPL-3.0. Loader and SDK by ada (cmdada). Fonts are Space Mono and Fira Code
